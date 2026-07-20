@@ -1,0 +1,20 @@
+# Quarto output and cache
+choose_v2.html
+choose_v2.knit.md
+choose_v2_cache/
+choose_v2_files/
+.quarto/
+
+# R objects and workspace
+.Rhistory
+.Rproj.user/
+*.Rproj
+
+# macOS
+.DS_Store
+.Spotlight-V100
+.Trashes
+
+# RStudio
+.Rproj.user
+rsconnect/

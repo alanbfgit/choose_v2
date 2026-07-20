@@ -1,0 +1,369 @@
+---
+title: "Two-Rate Group Sequential Design: Non-Binding Futility (v2 — Fine-grained Futility Grid)"
+author: ""
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    self-contained: true
+execute:
+  warning: false
+  message: false
+---
+
+## Setup
+
+```{r setup}
+library(gsDesign)
+library(tidyverse)
+library(parallel)
+library(knitr)
+library(kableExtra)
+library(ggrepel)
+
+# Design parameters
+p0         <- 0.2       # null proportion
+p1_design  <- 0.4       # alternative proportion
+alpha      <- 0.025     # one-sided type I error
+power_tgt  <- 0.80      # target power
+
+# Futility threshold grid: fine granularity from 0 to 0.2 (every 0.001)
+a_vals     <- seq(0, 0.2, by = 0.001)
+
+# Interim look fractions — three separate scenarios
+look_fracs <- c(0.25, 0.50, 0.75)
+
+# p0 values for sensitivity; p1 always p0 + 0.2
+p0_seq     <- seq(0.1, 0.6, by = 0.1)
+p1_seq     <- p0_seq + 0.2
+```
+
+## Sample Size
+
+`nBinomial` returns total n across both groups; divide for per-group n.
+
+```{r sample-size}
+n_total     <- ceiling(nBinomial(p1 = p0, p2 = p1_design, alpha = alpha,
+                                  beta = 1 - power_tgt, sided = 1))
+n_per_group <- ceiling(n_total / 2)
+
+# Final critical value: one-sided alpha = 0.025 -> z = 1.96
+# Non-binding futility does not inflate type I error; no adjustment needed
+z_final <- qnorm(1 - alpha)
+
+cat("n per group:", n_per_group, "\n")
+cat("Total n:    ", n_total,     "\n")
+cat("Final Z:    ", round(z_final, 4), "\n")
+```
+
+## O'Brien-Fleming Futility Boundaries
+
+For each interim look fraction, derive the non-binding futility Z boundary using the Lan-DeMets O'Brien-Fleming spending approximation via `gsDesign`.
+
+```{r futility-bounds}
+get_of_futility_bound <- function(look_frac, alpha = 0.025, beta = 0.20) {
+  des <- gsDesign(
+    k         = 2,
+    test.type = 6,       # one-sided, non-binding futility
+    alpha     = alpha,
+    beta      = beta,
+    timing    = look_frac,
+    sfu       = sfLDOF,  # O'Brien-Fleming efficacy spending
+    sfl       = sfLDOF   # O'Brien-Fleming futility spending
+  )
+  des$lower$bound[1]     # futility Z boundary at interim
+}
+
+fut_bounds <- tibble(
+  look_frac = look_fracs,
+  z_fut     = map_dbl(look_fracs, get_of_futility_bound)
+)
+
+fut_bounds |>
+  mutate(look_pct = paste0(look_frac * 100, "%"),
+         z_fut    = round(z_fut, 3)) |>
+  select(look_pct, z_fut) |>
+  kable(col.names = c("Interim Look", "OF Futility Z Boundary"),
+        caption   = "O'Brien-Fleming non-binding futility boundaries") |>
+  kable_styling(full_width = FALSE)
+```
+
+## Core Simulation Function
+
+Simulates `n_sim` two-sample binomial trials. The non-binding futility rule: **stop early if** (interim Z \< `z_fut`) **AND** (observed p1_hat - p0_hat \< `a_thresh`).
+
+```{r sim-function}
+sim_trial <- function(p0_true, p1_true, n_per, look_frac, z_fut, a_thresh,
+                      z_final, n_sim = 50000) {
+  n_int <- ceiling(n_per * look_frac)
+  n_rem <- n_per - n_int
+
+  x0_i   <- rbinom(n_sim, n_int, p0_true)
+  x1_i   <- rbinom(n_sim, n_int, p1_true)
+  p0_hat <- x0_i / n_int
+  p1_hat <- x1_i / n_int
+  p_pool <- (x0_i + x1_i) / (2 * n_int)
+  se_i   <- sqrt(pmax(p_pool * (1 - p_pool) * 2 / n_int, 1e-10))
+  z_i    <- (p1_hat - p0_hat) / se_i
+
+  futile <- (z_i < z_fut) & ((p1_hat - p0_hat) < a_thresh)
+
+  x0_f     <- x0_i + rbinom(n_sim, n_rem, p0_true)
+  x1_f     <- x1_i + rbinom(n_sim, n_rem, p1_true)
+  p_pool_f <- (x0_f + x1_f) / (2 * n_per)
+  se_f     <- sqrt(pmax(p_pool_f * (1 - p_pool_f) * 2 / n_per, 1e-10))
+  z_f      <- (x1_f / n_per - x0_f / n_per) / se_f
+
+  pwr <- mean(!futile & (z_f > z_final))
+  asn <- mean(ifelse(futile, 2 * n_int, 2 * n_per))
+
+  tibble(p0_true, p1_true, look_frac, a_thresh, power = pwr, asn)
+}
+```
+
+## Grid Search
+
+Search over all combinations of interim look fraction, `a_thresh`, and true p0 (with p1 = p0 + 0.2). Parallelised via `parallel::mclapply`.
+
+::: callout-note
+## Cached chunks
+
+The `grid-search` and `power-curve-sim` chunks both use `cache=TRUE`. Quarto will skip re-running them on subsequent renders as long as the chunk code is unchanged. **To force a fresh run**, change `set.seed()` in either chunk, or modify any upstream parameter (`a_vals`, `look_fracs`, `p0_seq`, `n_sim`, `n_per_group`, `z_final`, `fut_bounds`) — Quarto's cache is keyed on chunk code only, not on objects defined in earlier chunks. The safest way to invalidate both caches at once is to delete the `choose_v2_cache/` folder that Quarto creates alongside the output file.
+:::
+
+```{r grid-search, cache=TRUE}
+n_sim <- 50000
+
+grid <- expand_grid(
+  look_frac = look_fracs,
+  a_thresh  = a_vals,
+  p0_true   = p0_seq
+) |>
+  mutate(
+    p1_true = p0_true + 0.2,
+    z_fut   = map_dbl(look_frac,
+                      ~fut_bounds$z_fut[fut_bounds$look_frac == .x])
+  )
+
+n_cores <- max(1L, detectCores() - 1L)
+cat("Cores:", n_cores, "| Grid rows:", nrow(grid), "\n")
+
+set.seed(7382)
+results_list <- mclapply(
+  seq_len(nrow(grid)),
+  function(i) {
+    r <- grid[i, ]
+    sim_trial(r$p0_true, r$p1_true, n_per_group,
+              r$look_frac, r$z_fut, r$a_thresh, z_final, n_sim)
+  },
+  mc.cores = n_cores
+)
+
+results <- bind_rows(results_list)
+cat("Done. Rows:", nrow(results), "\n")
+```
+
+## Summary by Criterion
+
+Three ways to evaluate the power-ASN tradeoff across `a`:
+
+- **p0 = 0.2**: power at the design scenario only
+- **Worst p0**: minimum power over all p0 values (conservative view)
+- **Average p0**: mean power over all p0 values
+
+```{r criterion-summaries}
+crit_p02 <- results |>
+  filter(p0_true == 0.2) |>
+  select(look_frac, a_thresh, power, asn) |>
+  mutate(criterion = "p0 = 0.2")
+
+crit_worst <- results |>
+  summarise(power = min(power), asn = mean(asn),
+            .by = c(look_frac, a_thresh)) |>
+  mutate(criterion = "Worst p0")
+
+crit_avg <- results |>
+  summarise(power = mean(power), asn = mean(asn),
+            .by = c(look_frac, a_thresh)) |>
+  mutate(criterion = "Average p0")
+
+all_crit <- bind_rows(crit_p02, crit_worst, crit_avg) |>
+  mutate(
+    look_pct  = paste0(look_frac * 100, "% look"),
+    criterion = factor(criterion,
+                       levels = c("p0 = 0.2", "Worst p0", "Average p0"))
+  )
+```
+
+## Tables
+
+### Full results by p0
+
+```{r table-full}
+results |>
+  mutate(
+    look_pct = paste0(look_frac * 100, "%"),
+    a_thresh = round(a_thresh, 3),
+    power    = round(power, 3),
+    asn      = round(asn, 1)
+  ) |>
+  select(look_pct, p0_true, p1_true, a_thresh, power, asn) |>
+  arrange(look_pct, p0_true, a_thresh) |>
+  kable(col.names = c("Look", "p0", "p1", "a", "Power", "ASN"),
+        caption   = "Power and ASN by interim look, p0, and futility threshold a") |>
+  kable_styling(bootstrap_options = c("striped", "condensed"),
+                full_width = FALSE, font_size = 11) |>
+  collapse_rows(columns = 1:2, valign = "top")
+```
+
+### Summary by criterion
+
+```{r table-crit}
+all_crit |>
+  mutate(a_thresh = round(a_thresh, 3),
+         power    = round(power, 3),
+         asn      = round(asn, 1)) |>
+  select(criterion, look_pct, a_thresh, power, asn) |>
+  arrange(criterion, look_pct, a_thresh) |>
+  kable(col.names = c("Criterion", "Look", "a", "Power", "ASN"),
+        caption   = "Power and ASN by criterion, look, and a") |>
+  kable_styling(bootstrap_options = c("striped", "condensed"),
+                full_width = FALSE, font_size = 11) |>
+  collapse_rows(columns = 1:2, valign = "top")
+```
+
+## Plots
+
+### Power and ASN vs futility threshold *a*
+
+```{r plot-power-asn-by-a, fig.width=9, fig.height=5}
+all_crit |>
+  pivot_longer(c(power, asn), names_to = "metric", values_to = "value") |>
+  mutate(metric = if_else(metric == "power", "Power", "ASN")) |>
+  ggplot(aes(x = a_thresh, y = value,
+             colour = look_pct, linetype = criterion,
+             group = interaction(look_pct, criterion))) +
+  geom_line() +
+  geom_point(size = 1.5) +
+  facet_wrap(~metric, scales = "free_y") +
+  labs(x = "Futility threshold a", y = NULL,
+       colour = "Interim look", linetype = "Criterion",
+       title = "Power and ASN across futility thresholds") +
+  theme_bw()
+```
+
+### Power vs ASN tradeoff
+
+Arrow direction shows increasing `a` (0 to 1). Labels mark key transition points on the 25% look curve; the same `a` values apply to all three looks.
+
+```{r plot-power-vs-asn, fig.width=9, fig.height=4}
+label_df <- all_crit |>
+  filter(look_frac == 0.25,
+         abs(a_thresh - 0.0909) < 0.001 |
+         abs(a_thresh - 0.1818) < 0.001 |
+         abs(a_thresh - 0.2727) < 0.001 |
+         abs(a_thresh - 1)      < 0.001) |>
+  mutate(a_label = sprintf("a=%.2f", a_thresh))
+
+all_crit |>
+  ggplot(aes(x = asn, y = power, colour = look_pct)) +
+  geom_path(arrow = arrow(length = unit(0.2, "cm"), type = "closed"),
+            linewidth = 0.7) +
+  geom_point(size = 1.8) +
+  geom_text_repel(
+    data               = label_df,
+    aes(label          = a_label),
+    size               = 2.9,
+    colour             = "grey15",
+    show.legend        = FALSE,
+    min.segment.length = 0.25,
+    box.padding        = 0.35,
+    point.padding      = 0.25,
+    nudge_x            = -4,
+    max.overlaps       = 20,
+    seed               = 7
+  ) +
+  facet_wrap(~criterion) +
+  labs(x = "ASN", y = "Power", colour = "Interim look",
+       title    = "Power vs ASN tradeoff by criterion and interim look",
+       subtitle = "Labels show futility threshold a (25% look); arrow = increasing a") +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+### Power vs *a* across p0 values (50% look)
+
+```{r plot-power-by-p0, fig.width=8, fig.height=4}
+results |>
+  filter(look_frac == 0.50) |>
+  mutate(p0_label = paste0("p0 = ", p0_true)) |>
+  ggplot(aes(x = a_thresh, y = power, colour = p0_label)) +
+  geom_line() +
+  geom_point(size = 1.5) +
+  labs(x = "Futility threshold a", y = "Power", colour = "True p0",
+       title = "Power by p0 across futility thresholds (50% interim look)") +
+  theme_bw()
+```
+
+## Power Curves
+
+Power as a function of effect size (p1 - p0) for each baseline p0, at four representative `a` values and all three interim look fractions.
+
+```{r power-curve-sim, cache=TRUE}
+delta_seq  <- seq(0, 0.40, by = 0.05)
+a_selected <- c(0, 0.182, 0.545, 1)
+
+pc_grid <- expand_grid(
+  p0_true   = p0_seq,
+  delta     = delta_seq,
+  a_thresh  = a_selected,
+  look_frac = look_fracs
+) |>
+  mutate(
+    p1_true = pmin(p0_true + delta, 1),
+    z_fut   = map_dbl(look_frac,
+                      ~fut_bounds$z_fut[fut_bounds$look_frac == .x])
+  )
+
+cat("Power curve grid rows:", nrow(pc_grid), "\n")
+
+set.seed(3819)
+pc_list <- mclapply(
+  seq_len(nrow(pc_grid)),
+  function(i) {
+    r <- pc_grid[i, ]
+    sim_trial(r$p0_true, r$p1_true, n_per_group,
+              r$look_frac, r$z_fut, r$a_thresh, z_final, n_sim = 20000)
+  },
+  mc.cores = n_cores
+)
+
+pc_results <- bind_rows(pc_list) |>
+  mutate(delta   = p1_true - p0_true,
+         a_label = paste0("a = ", round(a_thresh, 2)))
+
+cat("Power curve rows:", nrow(pc_results), "\n")
+```
+
+```{r plot-power-curves, fig.width=11, fig.height=7}
+pc_results |>
+  mutate(
+    p0_label = paste0("p0 = ", p0_true),
+    look_pct = paste0(look_frac * 100, "% look"),
+    a_label  = factor(a_label,
+                      levels = paste0("a = ", round(a_selected, 2)))
+  ) |>
+  ggplot(aes(x = delta, y = power,
+             colour = p0_label, linetype = a_label)) +
+  geom_line() +
+  geom_hline(yintercept = 0.80, linetype = "dotted", colour = "grey40") +
+  facet_wrap(~look_pct, nrow = 1) +
+  labs(x = "Effect size (p1 - p0)", y = "Power",
+       colour   = "True p0", linetype = "Futility a",
+       title    = "Power curves by baseline p0 and futility threshold",
+       subtitle = "Dotted line = 80% target") +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
